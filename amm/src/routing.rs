@@ -53,13 +53,22 @@ pub struct RouteLegResult {
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, Default)]
 pub struct RouteResult {
-    pub amount_in: u64,
-    pub amount_out: u64,
-    pub total_fee: u64,
-    pub protocol_fee: u64,
+    pub amount_in: u64, // first input mint only
+    pub amount_out: u64, // final output mint only
+    pub input_mint: Pubkey,
+    pub output_mint: Pubkey,
+    pub fees_by_mint: [MintFee; MAX_ROUTE_LEGS],
+    pub fee_mints_used: u8,
     pub price_impact_bps: u64,
     pub legs: [RouteLegResult; MAX_ROUTE_LEGS],
     pub legs_used: u8,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, Default)]
+pub struct MintFee {
+    pub mint: Pubkey,
+    pub total_fee: u64,
+    pub protocol_fee: u64,
 }
 
 /// Static route validation independent of pool state.
@@ -121,6 +130,7 @@ impl RouteContext {
     }
 
     pub fn validate(&self) -> Result<()> {
+        require!(!self.legs.is_empty() && self.legs.len() <= MAX_ROUTE_LEGS, AmmError::InvalidRoute);
         self.validate_mint_continuity()?;
         self.validate_no_duplicate_pools()?;
         self.validate_no_self_swaps()?;
@@ -150,18 +160,14 @@ impl RouteContext {
         self.legs[self.legs.len() - 1].output_mint
     }
 
-    /// Deterministic simulation bookkeeping: propagate an amount
-    /// through the legs applying each leg's caps, without touching
-    /// pool state. Actual execution replaces each step with the
-    /// curve quotation.
+    /// Single-leg cap helper only. Multi-leg simulations require real
+    /// curve quotations and intermediate amounts in each leg's mint.
     pub fn simulate_caps(&self, amount_in: u64) -> Result<u64> {
-        let mut amount = amount_in;
-
-        for leg in &self.legs {
-            amount = amount.min(leg.max_amount_in);
-        }
-
-        Ok(amount)
+        self.validate()?;
+        // Caps are denominated in each leg's input mint. Without curve
+        // quotations, a multi-leg cap simulation is dimensionally invalid.
+        require!(self.legs.len() == 1, AmmError::InvalidRoute);
+        Ok(amount_in.min(self.legs[0].max_amount_in))
     }
 }
 
@@ -173,55 +179,41 @@ pub fn aggregate_route(
     spot_before_x32: u128,
     spot_after_x32: u128,
 ) -> Result<RouteResult> {
-    require!(
-        leg_results.len() == route.legs.len(),
-        AmmError::InvalidRoute
-    );
-
+    route.validate()?;
+    require!(leg_results.len() == route.legs.len(), AmmError::InvalidRoute);
+    require!(spot_before_x32 > 0 && spot_after_x32 > 0, AmmError::InvalidOraclePrice);
     let mut result = RouteResult {
+        amount_in: leg_results[0].amount_in,
+        amount_out: leg_results[leg_results.len()-1].amount_out,
+        input_mint: route.first_input_mint(),
+        output_mint: route.final_output_mint(),
         legs_used: leg_results.len() as u8,
         ..RouteResult::default()
     };
-
-    for (leg, leg_result) in route.legs.iter().zip(leg_results) {
-        require!(
-            leg_result.amount_out >= leg.minimum_amount_out,
-            AmmError::SlippageExceeded
-        );
-
-        require!(
-            leg_result.amount_in <= leg.max_amount_in,
-            AmmError::SlippageExceeded
-        );
-
-        result.amount_in = crate::math::add_u64(
-            result.amount_in,
-            leg_result.amount_in
-        )?;
-
-        result.amount_out = crate::math::add_u64(
-            result.amount_out,
-            leg_result.amount_out
-        )?;
-
-        result.total_fee = crate::math::add_u64(
-            result.total_fee,
-            leg_result.total_fee
-        )?;
-
-        result.protocol_fee = crate::math::add_u64(
-            result.protocol_fee,
-            leg_result.protocol_fee
-        )?;
+    for (i, (leg, fill)) in route.legs.iter().zip(leg_results).enumerate() {
+        require!(fill.amount_in > 0 && fill.amount_out > 0, AmmError::InvalidAmount);
+        require!(fill.amount_out >= leg.minimum_amount_out && fill.amount_in <= leg.max_amount_in, AmmError::SlippageExceeded);
+        require!(fill.protocol_fee <= fill.total_fee && fill.total_fee <= fill.amount_in, AmmError::InvalidFee);
+        if i > 0 {
+            require!(leg_results[i-1].amount_out == fill.amount_in, AmmError::InvalidRoute);
+        }
+        result.legs[i] = *fill;
+        let used = result.fee_mints_used as usize;
+        let slot = match result.fees_by_mint[..used].iter().position(|f| f.mint == leg.input_mint) {
+            Some(j) => j,
+            None => {
+                require!(used < MAX_ROUTE_LEGS, AmmError::InvalidRoute);
+                result.fees_by_mint[used].mint = leg.input_mint;
+                result.fee_mints_used += 1;
+                used
+            }
+        };
+        let fee = &mut result.fees_by_mint[slot];
+        fee.total_fee = crate::math::add_u64(fee.total_fee, fill.total_fee)?;
+        fee.protocol_fee = crate::math::add_u64(fee.protocol_fee, fill.protocol_fee)?;
     }
-
-    if spot_before_x32 > 0 {
-        result.price_impact_bps = crate::math::deviation_bps(
-            spot_after_x32,
-            spot_before_x32
-        )?;
-    }
-
+    // Both prices must be denominated in final-output units per original input.
+    result.price_impact_bps = crate::math::deviation_bps(spot_after_x32, spot_before_x32)?;
     Ok(result)
 }
 
@@ -310,5 +302,25 @@ mod tests {
             .collect();
 
         assert!(RouteContext::new(legs).is_err());
+    }
+}
+
+#[cfg(test)]
+mod accounting_regressions {
+    use super::*;
+    #[test]
+    fn separate_mint_fees_and_contiguous_amounts() {
+        let a=Pubkey::new_unique(); let b=Pubkey::new_unique(); let c=Pubkey::new_unique();
+        let leg = |input_mint,output_mint| RouteLeg {pool: Pubkey::new_unique(), model: LegModel::ConstantProduct, input_mint, output_mint, max_amount_in: 1000, minimum_amount_out: 1, sqrt_price_limit_x32: 0};
+        let route=RouteContext::new(vec![leg(a,b),leg(b,c)]).unwrap();
+        let mut fills=[RouteLegResult{amount_in:100,amount_out:200,total_fee:3,protocol_fee:1},RouteLegResult{amount_in:200,amount_out:300,total_fee:6,protocol_fee:2}];
+        let r=aggregate_route(&route,&fills,1<<32,1<<32).unwrap();
+        assert_eq!((r.amount_in,r.amount_out),(100,300));
+        assert_eq!(r.fee_mints_used,2);
+        assert_eq!((r.fees_by_mint[0].mint,r.fees_by_mint[0].total_fee),(a,3));
+        assert_eq!((r.fees_by_mint[1].mint,r.fees_by_mint[1].total_fee),(b,6));
+        assert_eq!(r.legs[1].amount_out,300);
+        fills[1].amount_in=199;
+        assert!(aggregate_route(&route,&fills,1<<32,1<<32).is_err());
     }
 }

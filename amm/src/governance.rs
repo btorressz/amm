@@ -105,7 +105,7 @@ pub struct GovernanceProposal {
 impl GovernanceProposal {
     pub const SPACE: usize = 8
         + 1
-        + 32 * 3
+        + 32 * 2
         + PoolConfig::SPACE
         + 8 * 3
         + 2;
