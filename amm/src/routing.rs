@@ -160,18 +160,14 @@ impl RouteContext {
         self.legs[self.legs.len() - 1].output_mint
     }
 
-    /// Deterministic simulation bookkeeping: propagate an amount
-    /// through the legs applying each leg's caps, without touching
-    /// pool state. Actual execution replaces each step with the
-    /// curve quotation.
+    /// Single-leg cap helper only. Multi-leg simulations require real
+    /// curve quotations and intermediate amounts in each leg's mint.
     pub fn simulate_caps(&self, amount_in: u64) -> Result<u64> {
-        let mut amount = amount_in;
-
-        for leg in &self.legs {
-            amount = amount.min(leg.max_amount_in);
-        }
-
-        Ok(amount)
+        self.validate()?;
+        // Caps are denominated in each leg's input mint. Without curve
+        // quotations, a multi-leg cap simulation is dimensionally invalid.
+        require!(self.legs.len() == 1, AmmError::InvalidRoute);
+        Ok(amount_in.min(self.legs[0].max_amount_in))
     }
 }
 
