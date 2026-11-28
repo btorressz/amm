@@ -198,10 +198,9 @@ pub fn quote(
 
     // Quote freshness: quotes expire quickly by design.
     require!(
-        current_slot.saturating_sub(config.config_slot)
-            <= QUOTE_TTL_SLOTS
-            || config.config_slot == 0
-            || current_slot >= config.config_slot,
+        config.config_slot != 0
+            && current_slot >= config.config_slot
+            && current_slot - config.config_slot <= QUOTE_TTL_SLOTS,
         AmmError::StaleQuote
     );
 
@@ -212,7 +211,8 @@ pub fn quote(
         config.gamma_x32
     )?;
 
-    let half = half_spread(config, volatility_bps)?;
+    // half_spread returns a dimensionless Q32 fraction, not a token price.
+    let half = math::mul_div_ceil(reservation, half_spread(config, volatility_bps)?, Q32)?;
 
     let bid = math::sub(reservation, half)?;
     let ask = math::add(reservation, half)?;
@@ -264,7 +264,7 @@ mod tests {
             volatility_weight_x32: Q32 / 10,
             max_quote_bps: 1_000,
             max_inventory_bps: 5_000,
-            config_slot: 0,
+            config_slot: 100,
         }
     }
 
@@ -326,12 +326,31 @@ mod tests {
         cfg.enabled = false;
 
         assert!(quote(
-            &Pool::default(),
+            &Pool::test_fixture(),
             &cfg,
             Q32,
             10,
             0,
             1
         ).is_err());
+    }
+}
+
+#[cfg(test)]
+mod freshness_regressions {
+    use super::*;
+    #[test]
+    fn rejects_expired_future_and_uninitialized_slots() {
+        let pool = Pool::test_fixture();
+        let mut cfg = MarketMakerConfig { enabled: true, gamma_x32: 0,
+            base_spread_bps: 10, volatility_weight_x32: 0,
+            max_quote_bps: 1000, max_inventory_bps: 5000, config_slot: 100 };
+        assert!(quote(&pool,&cfg,10*Q32,0,0,99).is_err());
+        assert!(quote(&pool,&cfg,10*Q32,0,0,125).is_ok());
+        assert!(quote(&pool,&cfg,10*Q32,0,0,126).is_err());
+        let q = quote(&pool,&cfg,10*Q32,0,0,100).unwrap();
+        assert!(q.half_spread_x32 > Q32 / 200);
+        cfg.config_slot = 0;
+        assert!(quote(&pool,&cfg,Q32,0,0,1).is_err());
     }
 }

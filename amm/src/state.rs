@@ -79,6 +79,9 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    // Borsh payload only: one enum tag, fixed fields, no account discriminator.
+    pub const SPACE: usize = 1 + 3 * 2 + 8 + 4 + 2 * 2 + 1 + 2 * 32 + 8 + 3 * 2;
+
     pub fn validate(&self) -> Result<()> {
         require!(
             self.base_fee_bps <= self.max_fee_bps,
@@ -250,6 +253,33 @@ pub struct Pool {
 
 impl Pool {
     pub const SPACE: usize = 1024;
+
+    #[cfg(test)]
+    pub fn test_fixture() -> Self {
+        Self {
+            authority: Pubkey::new_unique(), creator: Pubkey::new_unique(),
+            mint_a: Pubkey::new_unique(), mint_b: Pubkey::new_unique(),
+            vault_a: Pubkey::new_unique(), vault_b: Pubkey::new_unique(),
+            lp_mint: Pubkey::new_unique(), ticks: Pubkey::new_unique(),
+            nonce: 0, bump: 0, decimals: 6, paused: false,
+            config: PoolConfig {
+                pool_type: PoolType::ConstantProduct, base_fee_bps: 30,
+                max_fee_bps: 30, protocol_fee_share_bps: 2000,
+                amplification: 0, initial_tick: 0,
+                volatility_weight_bps: 0, inventory_weight_bps: 0,
+                oracle_enabled: true, oracle_feed_a: [1; 32], oracle_feed_b: [2; 32],
+                max_oracle_age: 30, max_confidence_bps: 100,
+                max_price_deviation_bps: 1000, depeg_limit_bps: 0,
+            },
+            reserve_a: 1_000_000, reserve_b: 1_000_000, lp_supply: 1_000_000,
+            protocol_fees_a: 0, protocol_fees_b: 0, position_fees_a: 0, position_fees_b: 0,
+            sqrt_price_x32: 0, current_tick: 0, active_liquidity: 0,
+            fee_growth_a_x32: 0, fee_growth_b_x32: 0,
+            observation: Observation::default(),
+            oracle: OracleSnapshot { price_x32: Q32, publish_time_a: 100, publish_time_b: 100, confidence_bps: 10 },
+            volume_a: 0, volume_b: 0, total_swaps: 0, created_at: 100, updated_at: 100,
+        }
+    }
 
     pub fn is_concentrated(&self) -> bool {
         self.config.pool_type.is_concentrated()
@@ -463,4 +493,17 @@ pub struct FeesCollected {
     pub amount_a: u64,
     pub amount_b: u64,
     pub protocol: bool,
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use super::*;
+    #[test]
+    fn config_space_is_borsh_payload() {
+        let config = Pool::test_fixture().config;
+        let mut bytes = Vec::new();
+        config.serialize(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), PoolConfig::SPACE);
+        assert_eq!(PoolConfig::SPACE, 102);
+    }
 }

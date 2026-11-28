@@ -274,7 +274,7 @@ mod tests {
         let mut i = inputs();
         i.oracle_age_seconds = 10_000;
 
-        let (_, response) = evaluate(&Pool::default(), &i, 1_000, 5_000).unwrap();
+        let (_, response) = evaluate(&Pool::test_fixture(), &i, 1_000, 5_000).unwrap();
 
         assert_eq!(response, AdverseResponse::TemporaryRestriction);
     }

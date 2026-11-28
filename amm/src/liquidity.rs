@@ -662,6 +662,20 @@ pub fn validate_lp_supply(
     Ok(())
 }
 
+/// Reconcile external SPL burns before pricing deposits or withdrawals.
+/// Remaining LPs own all accounted reserves pro rata. If every share is
+/// burned, preserve orphaned reserves and pause; do not grant them to a
+/// new depositor or administrator. A separate recovery design is required.
+pub fn reconcile_lp_supply(pool: &mut Pool, actual_supply: u64) -> Result<()> {
+    require!(!pool.is_concentrated(), AmmError::UnsupportedPoolType);
+    validate_lp_supply(pool.lp_supply, actual_supply)?;
+    pool.lp_supply = actual_supply;
+    if actual_supply == 0 && (pool.reserve_a != 0 || pool.reserve_b != 0) {
+        pool.paused = true;
+    }
+    Ok(())
+}
+
 pub fn validate_pool_limits(pool: &Pool) -> Result<()> {
     require!(
         pool.reserve_a <= MAX_RESERVE
@@ -670,4 +684,25 @@ pub fn validate_pool_limits(pool: &Pool) -> Result<()> {
     );
 
     risk::validate_pool_accounting(pool)
+}
+
+#[cfg(test)]
+mod lp_burn_regressions {
+    use super::*;
+    #[test]
+    fn remaining_shares_retain_pro_rata_claim() {
+        let mut pool = Pool::test_fixture();
+        reconcile_lp_supply(&mut pool, 500_000).unwrap();
+        let quote = quote_remove_liquidity(&pool, 500_000).unwrap();
+        assert_eq!((quote.amount_a, quote.amount_b),(1_000_000,1_000_000));
+        assert!(reconcile_lp_supply(&mut pool, 500_001).is_err());
+    }
+    #[test]
+    fn all_burned_reserves_are_not_reassigned() {
+        let mut pool = Pool::test_fixture();
+        reconcile_lp_supply(&mut pool, 0).unwrap();
+        assert!(pool.paused);
+        assert_eq!(pool.reserve_a,1_000_000);
+        assert!(add_liquidity(&mut pool, 1000,1000,1).is_err());
+    }
 }

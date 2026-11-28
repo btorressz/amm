@@ -284,136 +284,75 @@ pub fn ewma(
 
 pub const Q64: u128 = 1u128 << 64;
 
+/// Exact conversion; multiplication rejects discarded high bits.
 pub fn q64_from_q32(value_x32: u128) -> Result<u128> {
-    // x/2^32 -> x/2^64 is an exact left shift by 32.
-    value_x32
-        .checked_shl(32)
-        .ok_or_else(|| error!(AmmError::MathOverflow))
+    mul(value_x32, Q32)
 }
 
+/// Nearest Q32 value, ties upward; retain the full u128 output domain.
 pub fn q32_from_q64(value_x64: u128) -> Result<u128> {
-    // Round toward the nearest Q32 value; ties round up.
-    let integer = value_x64 >> 32;
-    let fraction = value_x64 & 0xFFFF_FFFF;
-
-    let rounded = if fraction >= 0x8000_0000 {
-        integer.checked_add(1)
+    let whole = value_x64 >> 32;
+    if value_x64 & (Q32 - 1) >= Q32 / 2 {
+        add(whole, 1)
     } else {
-        Some(integer)
-    };
-
-    let rounded = rounded
-        .ok_or_else(|| error!(AmmError::MathOverflow))?;
-
-    to_u64(rounded)
-        .map(|v| v as u128)
+        Ok(whole)
+    }
 }
 
-pub fn q64_ratio(
-    numerator: u128,
-    denominator: u128,
-) -> Result<u128> {
-    require!(
-        denominator > 0,
-        AmmError::DivisionByZero
-    );
-
-    let integer = numerator / denominator;
-    let remainder = numerator % denominator;
-
-    let whole = mul(integer, Q64)?;
-    let fraction = mul_div(
-        remainder,
-        Q64,
-        denominator
-    )?;
-
+/// Floor(numerator * 2^64 / denominator), without a 192-bit temporary.
+/// Each of 64 binary fractional steps keeps remainder < denominator.
+pub fn q64_ratio(numerator: u128, denominator: u128) -> Result<u128> {
+    require!(denominator != 0, AmmError::DivisionByZero);
+    let whole = mul(numerator / denominator, Q64)?;
+    let mut rem = numerator % denominator;
+    let mut fraction = 0u128;
+    for _ in 0..64 {
+        fraction <<= 1;
+        let complement = denominator - rem;
+        if rem >= complement {
+            rem -= complement;
+            fraction |= 1;
+        } else {
+            rem += rem; // strictly below denominator, hence cannot overflow
+        }
+    }
     add(whole, fraction)
 }
 
-pub fn q64_mul(
-    a_x64: u128,
-    b_x64: u128,
-) -> Result<u128> {
-    // a/2^64 * b/2^64 = a*b / 2^64, decomposed as
-    // a = a_hi * 2^64 + a_lo so no intermediate exceeds
-    // u128. Result rounds up on the dropped low half.
-    let a_hi = a_x64 >> 64;
-    let a_lo = a_x64 & u128::from(u64::MAX);
-
-    let b_hi = b_x64 >> 64;
-    let b_lo = b_x64 & u128::from(u64::MAX);
-
-    if a_hi > 0 && b_hi > 0 {
-        return err!(AmmError::MathOverflow);
-    }
-
-    let ll = mul(a_lo, b_lo)?;
-
-    let cross = add(
-        mul(a_hi, b_lo)?,
-        mul(a_lo, b_hi)?
-    )?;
-
-    let ll_hi = ll >> 64;
-    let ll_lo = ll & u128::from(u64::MAX);
-
-    let result = add(mul(cross, Q64)?, ll_hi)?;
-
-    // Conservative rounding on the dropped fraction.
-    if ll_lo >= 0x8000_0000_0000_0000 {
-        return add(result, 1);
-    }
-
-    Ok(result)
+/// Floor(a*b/2^64) using four 64-bit limbs.
+/// All terms are nonnegative; checked additions reject unrepresentable results.
+pub fn q64_mul(a_x64: u128, b_x64: u128) -> Result<u128> {
+    let mask = u64::MAX as u128;
+    let (ah, al) = (a_x64 >> 64, a_x64 & mask);
+    let (bh, bl) = (b_x64 >> 64, b_x64 & mask);
+    let high = mul(mul(ah, bh)?, Q64)?;
+    let cross_a = mul(ah, bl)?;
+    let cross_b = mul(al, bh)?;
+    let low = mul(al, bl)? >> 64;
+    add(add(add(high, cross_a)?, cross_b)?, low)
 }
 
-pub fn q64_div(
-    a_x64: u128,
-    b_x64: u128,
-) -> Result<u128> {
-    require!(
-        b_x64 > 0,
-        AmmError::DivisionByZero
-    );
-
-    // a/2^64 / (b/2^64) = a * 2^64 / b, computed as
-    // (a/b) * 2^64 plus the remainder-scaled fraction.
-    let integer = a_x64 / b_x64;
-    let remainder = a_x64 % b_x64;
-
-    let whole = mul(integer, Q64)?;
-
-    if remainder == 0 {
-        return Ok(whole);
-    }
-
-    // remainder * 2^64 may exceed u128 for very large b;
-    // scale in two halves in that case.
-    let scaled = if b_x64 <= (u128::MAX >> 64) {
-        mul(remainder, Q64)? / b_x64
-    } else {
-        let hi = remainder >> 64;
-        let lo = remainder & u128::from(u64::MAX);
-
-        let partial_hi = mul(hi / b_x64, Q64)?;
-        let partial_lo =
-            mul(hi % b_x64, Q64)? / b_x64
-            + mul(lo, Q64)? / b_x64;
-
-        add(partial_hi, partial_lo)?
-    };
-
-    add(whole, scaled)
+pub fn q64_div(a_x64: u128, b_x64: u128) -> Result<u128> {
+    q64_ratio(a_x64, b_x64)
 }
 
+/// Floor(sqrt(value_x64 * 2^64)), a 192-bit radicand.
+/// Restoring base-4 square root: 96 fixed iterations; root fits 96 bits,
+/// remainder fits 98 bits. The low 64 radicand bits are implicit zeros.
 pub fn q64_sqrt(value_x64: u128) -> Result<u128> {
-    if value_x64 == 0 {
-        return Ok(0);
+    let mut root = 0u128;
+    let mut rem = 0u128;
+    for i in (0u32..96).rev() {
+        let pair = if i >= 32 { (value_x64 >> (2 * (i - 32))) & 3 } else { 0 };
+        rem = (rem << 2) | pair;
+        let trial = (root << 2) | 1;
+        root <<= 1;
+        if rem >= trial {
+            rem -= trial;
+            root |= 1;
+        }
     }
-
-    // sqrt(v / 2^128) * 2^64 = sqrt(v).
-    Ok(sqrt(value_x64))
+    Ok(root)
 }
 
 pub fn weighted_average(
@@ -631,5 +570,36 @@ mod tests {
         assert!(spread_bps(110, 100).is_ok());
         assert!(spread_bps(100, 110).is_err());
         assert!(spread_bps(110, 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod q64_regressions {
+    use super::*;
+    #[test]
+    fn multiplication_identity_and_overflow() {
+        assert_eq!(q64_mul(Q64, Q64).unwrap(), Q64);
+        assert_eq!(q64_mul(3*Q64/2, 3*Q64/2).unwrap(), 9*Q64/4);
+        assert_eq!(q64_mul(u128::MAX, Q64).unwrap(), u128::MAX);
+        assert!(q64_mul(u128::MAX, 2*Q64).is_err());
+        assert_eq!(q64_mul(1, 1).unwrap(), 0);
+    }
+    #[test]
+    fn large_denominator_and_conversion() {
+        assert_eq!(q64_div(Q64, 2*Q64).unwrap(), Q64/2);
+        assert_eq!(q64_ratio(u128::MAX-1, u128::MAX).unwrap(), Q64-1);
+        assert_eq!(q64_div(u128::MAX, u128::MAX).unwrap(), Q64);
+        assert!(q64_div(u128::MAX, 1).is_err());
+        assert!(q64_div(1, 0).is_err());
+        assert!(q64_from_q32((u128::MAX >> 32)+1).is_err());
+        assert_eq!(q32_from_q64(u128::MAX).unwrap(), 1u128 << 96);
+    }
+    #[test]
+    fn scaled_sqrt_boundaries() {
+        assert_eq!(q64_sqrt(0).unwrap(), 0);
+        assert_eq!(q64_sqrt(1).unwrap(), 1u128 << 32);
+        assert_eq!(q64_sqrt(Q64).unwrap(), Q64);
+        assert_eq!(q64_sqrt(Q64/4).unwrap(), Q64/2);
+        assert_eq!(q64_sqrt(u128::MAX).unwrap(), (1u128 << 96)-1);
     }
 }

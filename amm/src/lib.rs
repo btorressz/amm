@@ -18,13 +18,23 @@ pub mod fees;
 pub mod oracle;
 pub mod risk;
 pub mod errors;
+pub mod tick_array;
+pub mod routing;
+pub mod execution;
+pub mod market_making;
+pub mod inventory;
+pub mod volatility;
+pub mod adverse_selection;
+pub mod agents;
+pub mod governance;
+pub mod analytics;
 
 pub use state::*;
 pub use errors::*;
 
-// IMPORTANT:
-// Keep your actual Solana Playground program ID.
-declare_id!("11111111111111111111111111111111");
+// Development-only template ID. Replace with the actual Playground program
+// public key before deployment (and regenerate the IDL). No keypair is included.
+declare_id!("CS6xWEypTWhEMSS14uq2zC5pWMbAu1bMAuDsNww8oTP6");
 
 #[program]
 pub mod amm {
@@ -181,8 +191,8 @@ pub mod amm {
 
         market.validate()?;
 
-        liquidity::validate_lp_supply(
-            market.pool.lp_supply,
+        liquidity::reconcile_lp_supply(
+            &mut market.pool,
             ctx.accounts.lp_mint.supply
         )?;
 
@@ -227,10 +237,7 @@ pub mod amm {
 
         ctx.accounts.lp_mint.reload()?;
 
-        liquidity::validate_lp_supply(
-            market.pool.lp_supply,
-            ctx.accounts.lp_mint.supply
-        )?;
+        require_eq!(market.pool.lp_supply, ctx.accounts.lp_mint.supply, AmmError::InvariantViolation);
 
         emit!(LiquidityChanged {
             pool: market.pool.key(),
@@ -264,8 +271,8 @@ pub mod amm {
 
         market.validate()?;
 
-        liquidity::validate_lp_supply(
-            market.pool.lp_supply,
+        liquidity::reconcile_lp_supply(
+            &mut market.pool,
             ctx.accounts.lp_mint.supply
         )?;
 
@@ -301,10 +308,7 @@ pub mod amm {
 
         ctx.accounts.lp_mint.reload()?;
 
-        liquidity::validate_lp_supply(
-            market.pool.lp_supply,
-            ctx.accounts.lp_mint.supply
-        )?;
+        require_eq!(market.pool.lp_supply, ctx.accounts.lp_mint.supply, AmmError::InvariantViolation);
 
         emit!(LiquidityChanged {
             pool: market.pool.key(),
@@ -875,12 +879,22 @@ pub mod amm {
     // ADMINISTRATIVE INSTRUCTIONS
     // =====================================================
 
+    /// Permissionless reconciliation of external LP burns. A fully burned
+    /// funded pool is paused with its residual reserves preserved.
+    pub fn sync_lp_supply(ctx: Context<SyncLpSupply>) -> Result<()> {
+        liquidity::reconcile_lp_supply(&mut ctx.accounts.pool, ctx.accounts.lp_mint.supply)?;
+        Ok(())
+    }
+
     pub fn set_pool_paused(
         ctx: Context<AdminPool>,
         paused: bool,
     ) -> Result<()> {
         let pool = &mut ctx.accounts.pool;
 
+        if !paused && !pool.is_concentrated() && pool.lp_supply == 0 {
+            require!(pool.reserve_a == 0 && pool.reserve_b == 0, AmmError::InvariantViolation);
+        }
         pool.paused = paused;
 
         pool.updated_at =
@@ -1332,6 +1346,14 @@ pub struct ReadPool<'info> {
 // =========================================================
 // ADMINISTRATIVE ACCOUNTS
 // =========================================================
+
+#[derive(Accounts)]
+pub struct SyncLpSupply<'info> {
+    #[account(mut, seeds = [b"pool", pool.creator.as_ref(), &pool.nonce.to_le_bytes()], bump = pool.bump, has_one = lp_mint)]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(seeds = [b"lp", pool.key().as_ref()], bump)]
+    pub lp_mint: Account<'info, Mint>,
+}
 
 #[derive(Accounts)]
 pub struct AdminPool<'info> {
