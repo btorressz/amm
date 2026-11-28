@@ -104,7 +104,7 @@ pub fn adverse_risk_score(
         2,
     )?;
 
-    Ok(composite.min(MAX_ADVERSE_SCORE))
+    Ok(math::to_u64(composite.min(MAX_ADVERSE_SCORE as u128))?)
 }
 
 #[derive(
