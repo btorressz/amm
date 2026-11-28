@@ -201,7 +201,9 @@ pub fn project_short_term_bps(
     )?;
 
     // Cap projections at a full depeg-scale move.
-    Ok(projection.min(10_000))
+    let capped = projection.min(10_000);
+
+    Ok(math::to_u64(capped)?)
 }
 
 #[cfg(test)]
